@@ -78,3 +78,6 @@ Executes:
 - `test-triage.js` (6/6 AI Clinical NLP triage scenarios)
 - `test-api.js` (Auth + Triage API integration)
 - `test-platform.js` (Migrations up/down, 26 AP + 33 TS district coverage, directory filtering, map markers, analytics, AP triage routing, CSV/Excel/JSON export, and import validation/deduplication)
+
+
+https://ai-emergency-1.onrender.com

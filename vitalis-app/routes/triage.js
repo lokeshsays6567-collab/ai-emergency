@@ -73,6 +73,13 @@ function isProperHospital(h) {
     fType.includes("super-speciality") ||
     fType.includes("corporate") ||
     fType.includes("trust") ||
+    fType.includes("area hospital") ||
+    fType.includes("district hospital") ||
+    fType.includes("general hospital") ||
+    fType.includes("community health") ||
+    fType.includes("primary health") ||
+    h.category_tier === "Tertiary" ||
+    h.category_tier === "Secondary" ||
     type.includes("hospital") ||
     type.includes("teaching") ||
     name.includes("hospital") ||
@@ -224,7 +231,7 @@ function nearestHospitals({
       availableDoctorLabel = "Emergency Medicine Physician Available (24×7)";
     }
 
-    // Capability score (bonus lowers effective distance for sorting)
+    // Capability score (modest bonus so nearby proper hospitals aren't beaten by far-away ones)
     let capabilityBonus = 0;
     if (isPrimaryMatch) capabilityBonus += 25;
     else if (isSecondaryMatch) capabilityBonus += 15;
@@ -232,7 +239,7 @@ function nearestHospitals({
     if (urgency === "Emergency" && isEmergency) capabilityBonus += 15;
     if (trauma === true && isTrauma) capabilityBonus += 15;
 
-    const rankScore = distanceKm - (capabilityBonus * 0.35);
+    const rankScore = distanceKm - (capabilityBonus * 0.08);
 
     // Match badge to explain why it was recommended
     let matchBadge = "Nearby Hospital";
@@ -265,11 +272,34 @@ function nearestHospitals({
     };
   });
 
-  // 3. Prioritize hospitals where the required specialist doctor is available within 200 km
-  const specialistEquipped = evaluated.filter((h) => h.doctorAvailable && h.distanceKm <= 200);
-  const finalPool = specialistEquipped.length > 0 ? specialistEquipped : evaluated;
-
-  finalPool.sort((a, b) => a.rankScore - b.rankScore);
+  // 3. Prioritize local specialist hospitals (within 35 km).
+  // If none exist nearby (e.g. rural/district towns), show the genuinely nearest proper
+  // hospitals within 25 km alongside the nearest specialist-equipped hospitals.
+  const localSpecialist = evaluated.filter((h) => h.doctorAvailable && h.distanceKm <= 35);
+  let finalPool;
+  if (localSpecialist.length > 0) {
+    finalPool = [...localSpecialist].sort((a, b) => a.rankScore - b.rankScore || a.distanceKm - b.distanceKm);
+  } else {
+    const localProper = evaluated.filter((h) => h.distanceKm <= 25).sort((a, b) => a.distanceKm - b.distanceKm);
+    const regionalSpecialist = evaluated
+      .filter((h) => h.doctorAvailable && h.distanceKm <= 200)
+      .sort((a, b) => a.distanceKm - b.distanceKm);
+    if (localProper.length > 0) {
+      const seen = new Set();
+      finalPool = [];
+      for (const h of [...localProper.slice(0, Math.max(4, limit - 2)), ...regionalSpecialist.slice(0, 2)]) {
+        if (!seen.has(h.id)) {
+          seen.add(h.id);
+          finalPool.push(h);
+        }
+      }
+      finalPool.sort((a, b) => a.distanceKm - b.distanceKm);
+    } else if (regionalSpecialist.length > 0) {
+      finalPool = regionalSpecialist;
+    } else {
+      finalPool = [...evaluated].sort((a, b) => a.distanceKm - b.distanceKm);
+    }
+  }
 
   console.log("Top ranked nearest proper hospitals:");
   finalPool.slice(0, limit).forEach((h, idx) => {
@@ -292,16 +322,15 @@ function nearestEmergencyHospitals({
   console.log("\n===== EMERGENCY HOSPITAL SEARCH =====");
   console.log("Received location:", { lat, lng });
 
-  // Prefer proper hospitals that have 24x7 emergency or trauma care
+  // Prefer proper hospitals that have 24x7 emergency or trauma care nearby (within 25 km).
+  // In districts/towns where fewer than 3 hospitals are tagged emergency=true within 25 km,
+  // include all proper hospitals so the user always sees the genuinely closest hospitals.
   const allHospitals = getHospitalsPool();
-  let pool = allHospitals.filter(
-    (h) => isProperHospital(h) && (h.emergency === true || h.trauma === true)
+  const proper = allHospitals.filter(isProperHospital);
+  const emergencyNearby = proper.filter(
+    (h) => (h.emergency === true || h.trauma === true) && haversine(lat, lng, h.lat, h.lng) <= 25
   );
-
-  // Fallback to all proper hospitals if fewer than 3 found
-  if (pool.length < 3) {
-    pool = allHospitals.filter(isProperHospital);
-  }
+  const pool = emergencyNearby.length >= 3 ? emergencyNearby : proper;
 
   const evaluated = pool.map((hospital) => {
     const distanceKm = Number(
@@ -381,32 +410,52 @@ router.get("/resolve-location", (req, res) => {
     return res.status(400).json({ error: "Location search query is required." });
   }
 
-  // 1. Check presets (all 59 districts)
-  const presetMatch = PRESET_LOCATIONS.find(
-    (p) => p.name.toLowerCase().includes(query) || p.district.toLowerCase() === query || p.id.includes(query)
-  );
+  // 1. Check presets (exact match first, then prefix/substring)
+  const presetMatch =
+    PRESET_LOCATIONS.find(
+      (p) => p.district.toLowerCase() === query || p.name.toLowerCase() === query
+    ) ||
+    PRESET_LOCATIONS.find(
+      (p) => p.district.toLowerCase().startsWith(query) || p.name.toLowerCase().startsWith(query)
+    ) ||
+    (query.length >= 3
+      ? PRESET_LOCATIONS.find((p) => p.name.toLowerCase().includes(query))
+      : null);
   if (presetMatch) {
     return res.json({ location: presetMatch });
   }
 
-  // 2. Search in hospital dataset by pincode, district, mandal, city_town, area
-  const matches = getHospitalsPool().filter(
-    (x) =>
-      hasValidCoordinates(x) &&
-      ((x.pincode && x.pincode.toLowerCase() === query) ||
+  // 2. Search in hospital dataset by pincode, city_town, mandal, district, area, name
+  const pool = getHospitalsPool().filter(hasValidCoordinates);
+  let matches = pool.filter((x) => x.pincode && x.pincode.toLowerCase() === query);
+  if (matches.length === 0) {
+    matches = pool.filter(
+      (x) =>
+        (x.city_town && x.city_town.toLowerCase() === query) ||
+        (x.mandal && x.mandal.toLowerCase() === query)
+    );
+  }
+  if (matches.length === 0) {
+    matches = pool.filter(
+      (x) =>
         (x.district && x.district.toLowerCase().includes(query)) ||
         (x.mandal && x.mandal.toLowerCase().includes(query)) ||
         (x.city_town && x.city_town.toLowerCase().includes(query)) ||
         (x.area && x.area.toLowerCase().includes(query)) ||
-        (x.name && x.name.toLowerCase().includes(query)))
-  );
+        (x.name && x.name.toLowerCase().includes(query))
+    );
+  }
 
   if (matches.length === 0) {
     return res.status(404).json({ error: `Could not locate "${query}". Please select a district or enter a valid town/PIN.` });
   }
 
-  const avgLat = matches.reduce((sum, x) => sum + x.lat, 0) / matches.length;
-  const avgLng = matches.reduce((sum, x) => sum + x.lng, 0) / matches.length;
+  // Use median coordinates to avoid outlier hospitals skewing the resolved location
+  const lats = matches.map((x) => x.lat).sort((a, b) => a - b);
+  const lngs = matches.map((x) => x.lng).sort((a, b) => a - b);
+  const mid = Math.floor(lats.length / 2);
+  const medLat = lats.length % 2 === 1 ? lats[mid] : (lats[mid - 1] + lats[mid]) / 2;
+  const medLng = lngs.length % 2 === 1 ? lngs[mid] : (lngs[mid - 1] + lngs[mid]) / 2;
 
   const displayName =
     [matches[0].city_town || matches[0].mandal, matches[0].district].filter(Boolean).join(", ") ||
@@ -416,8 +465,8 @@ router.get("/resolve-location", (req, res) => {
     location: {
       id: "custom_" + Date.now(),
       name: displayName,
-      lat: Number(avgLat.toFixed(6)),
-      lng: Number(avgLng.toFixed(6)),
+      lat: Number(medLat.toFixed(6)),
+      lng: Number(medLng.toFixed(6)),
       matchedCount: matches.length,
     },
   });

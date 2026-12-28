@@ -1303,7 +1303,7 @@ async function runDiseaseSearch() {
     return;
   }
 
-  const state = document.getElementById("disState")?.value || "Telangana";
+  const state = document.getElementById("disState")?.value || "All";
   const district = document.getElementById("disDistrict")?.value || "";
   const locationQuery = document.getElementById("disLocationQuery")?.value?.trim() || "";
   const radiusKm = document.getElementById("disRadius")?.value || "";

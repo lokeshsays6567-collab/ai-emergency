@@ -365,6 +365,7 @@ function getAllTriageCandidates() {
       JOIN districts d ON d.id = h.district_id
       LEFT JOIN hospital_categories c ON c.id = h.category_id
       WHERE h.lat IS NOT NULL AND h.lng IS NOT NULL
+        AND COALESCE(h.geolocation_status, '') != 'Incorrect'
     `)
     .all();
   return hydrateHospitals(db, rows);
